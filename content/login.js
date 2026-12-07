@@ -133,6 +133,34 @@
     // --- password step ---
     const pwInput = inputs('input[type="password"]')[0];
     if (pwInput) {
+      if (c.loginMode === 'email') {
+        const isSignupPw = /create (a )?password|set (a )?password|创建密码|设置密码/.test(lower);
+        if (isSignupPw) {
+          act('signup-pw:' + url, async () => {
+            status('filling_password');
+            const res = await chrome.runtime.sendMessage({ type: 'GET_SIGNUP_PASSWORD' }).catch(() => null);
+            if (!res || !res.password) return;
+            pwInput.focus();
+            setValue(pwInput, res.password);
+            const confirm = inputs('input[type="password"]')[1];
+            if (confirm) setValue(confirm, res.password);
+            await sleep(300);
+            clickButton(CONTINUE);
+          });
+          return;
+        }
+        // Email-login mode: switch to the one-time-code option instead of password.
+        act('to-email-code:' + url, async () => {
+          const clicked = clickButton([/one-time code/i, /email.*code/i, /code.*email/i, /passwordless/i, /验证码登录/, /使用验证码/, /一次性代码/]);
+          if (clicked) {
+            status('waiting_mail');
+            chrome.runtime.sendMessage({ type: 'EMAIL_CODE_SENT' }).catch(() => {});
+          } else {
+            manual('email_login', '找不到「邮箱验证码登录」入口，请在登录页手动选择');
+          }
+        });
+        return;
+      }
       act('password:' + url, async () => {
         status('filling_password');
         pwInput.focus();
@@ -152,13 +180,18 @@
     if (codeBoxes.length >= 4 || codeInput) {
       // Ask the background first: an SMS code from the phone flow wins over TOTP.
       const codeRes = await chrome.runtime.sendMessage({ type: 'GET_CODE' }).catch(() => null);
-      if (codeRes && codeRes.ok && codeRes.source === 'sms_pending') {
-        status('waiting_sms');
-        return; // SMS not arrived yet; do not fill anything
+      if (codeRes && codeRes.ok && (codeRes.source === 'sms_pending' || codeRes.source === 'mail_pending')) {
+        status(codeRes.source === 'mail_pending' ? 'waiting_mail' : 'waiting_sms');
+        return; // code not arrived yet; do not fill anything
+      }
+      if (codeRes && codeRes.ok && codeRes.source === 'mail_timeout') {
+        manual('mail_timeout', '邮箱接码超时，请手动输入验证码');
+        return;
       }
       const isEmailCode = /check your (email|inbox)|sent (to|a code to) your email|邮箱.*验证码|查看你的邮箱/.test(lower) &&
         !/authenticator|身份验证器|验证器应用/.test(lower) &&
-        !(codeRes && codeRes.source === 'sms');
+        !(codeRes && (codeRes.source === 'sms' || codeRes.source === 'mail')) &&
+        c.loginMode !== 'email';
       if (isEmailCode) {
         manual('email_code', '登录要求邮箱验证码，请在登录页手动输入');
         return;
@@ -172,7 +205,7 @@
         });
         return;
       }
-      if (!c.hasTotp && !(codeRes && codeRes.source === 'sms')) {
+      if (!c.hasTotp && !(codeRes && (codeRes.source === 'sms' || codeRes.source === 'mail'))) {
         manual('totp_missing', '登录要求 2FA，但该账号没有提供 2FA 密钥');
         return;
       }
@@ -202,6 +235,33 @@
         const opt = Array.from(document.querySelectorAll('button, [role="button"], a, li, label')).filter(visible)
           .find((el) => /authenticator|身份验证器|验证器应用/i.test(el.innerText || ''));
         if (opt) opt.click();
+      });
+      return;
+    }
+
+    // --- signup profile page (new account: name / birthday / age) ---
+    const nameInput = inputs('input[name="name"], input[autocomplete="name"], input[name="full_name"]')[0];
+    const dateInput = inputs('input[type="date"]')[0];
+    if (nameInput || dateInput) {
+      act('profile:' + url, async () => {
+        status('filling_profile');
+        if (nameInput && !nameInput.value) {
+          const local = (c.email.split('@')[0] || 'kevin').replace(/[^a-zA-Z]/g, ' ').trim();
+          const name = local.length >= 3 ? local.replace(/\b\w/g, (ch) => ch.toUpperCase()) : 'Kevin Chen';
+          nameInput.focus();
+          setValue(nameInput, name.slice(0, 40));
+        }
+        if (dateInput && !dateInput.value) setValue(dateInput, '1995-06-15');
+        document.querySelectorAll('input').forEach((el) => {
+          if (!visible(el) || el.value) return;
+          const hint = `${el.name} ${el.id} ${el.placeholder || ''}`.toLowerCase();
+          if (/year|yyyy|年/.test(hint)) setValue(el, '1995');
+          else if (/month|月份/.test(hint) || /mm/.test(hint)) setValue(el, '06');
+          else if (/day|日期/.test(hint) || /dd/.test(hint)) setValue(el, '15');
+          else if (/age|年龄/.test(hint)) setValue(el, '30');
+        });
+        await sleep(300);
+        clickButton([/^continue$/i, /^agree/i, /create/i, /^sign ?up$/i, /继续/, /同意/, /创建/]);
       });
       return;
     }

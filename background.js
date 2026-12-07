@@ -5,7 +5,7 @@
 //   -> intercept http://localhost:1455/auth/callback?code=...
 //   -> POST https://auth.openai.com/oauth/token -> record -> next account
 // Queue + results live in chrome.storage.session only (wiped when Chrome closes).
-importScripts('lib/totp.js', 'lib/format.js', 'lib/sms.js');
+importScripts('lib/totp.js', 'lib/format.js', 'lib/sms.js', 'lib/mail.js');
 
 // Management UI is the right-hand side panel: clicking the toolbar icon opens it.
 if (chrome.sidePanel && chrome.sidePanel.setPanelBehavior) {
@@ -15,6 +15,60 @@ if (chrome.sidePanel && chrome.sidePanel.setPanelBehavior) {
 const F = self.ChatAuthFormat;
 const T = self.ChatAuthTotp;
 const S = self.ChatAuthSms;
+const M = self.ChatAuthMail;
+
+// ---------- email-code login: mailbox polling ----------
+function stopMailPolling() {
+  if (run && run.mailTimer) { clearInterval(run.mailTimer); run.mailTimer = null; }
+}
+async function fetchMailOnce() {
+  const a = run.current;
+  if (a.mailUrl) return M.fetchCodeFromPickupUrl(a.mailUrl);
+  if (a.msRefreshToken) {
+    if (!run.mailAccessToken) {
+      const data = await M.exchangeMicrosoftToken(a);
+      run.mailAccessToken = data.access_token;
+      if (data.refresh_token) a.msRefreshToken = data.refresh_token; // rotation
+    }
+    try {
+      return await M.fetchCodeFromMicrosoft(a, run.mailAccessToken);
+    } catch (e) {
+      run.mailAccessToken = null; // force re-exchange next round
+      throw e;
+    }
+  }
+  return null;
+}
+function startMailPolling() {
+  if (!run || run.mailStage) return;
+  run.mailStage = 'waiting';
+  run.mailSinceMs = run.startedAtMs || Date.now();
+  (async () => {
+    try {
+      const base = await fetchMailOnce();
+      run.mailBaseline = base ? base.fingerprint : null;
+    } catch { run.mailBaseline = null; }
+  })();
+  run.mailTimer = setInterval(async () => {
+    if (!run || run.mailCode) { stopMailPolling(); return; }
+    if (Date.now() - run.mailSinceMs > 240000) {
+      stopMailPolling();
+      run.mailStage = 'timeout';
+      await setProgress(run.currentIndex, 'manual_required', { kind: 'mail_timeout', message: '邮箱接码超时（4 分钟未收到 OpenAI 验证码邮件），请手动输入或检查邮箱凭证' });
+      return;
+    }
+    try {
+      const hit = await fetchMailOnce();
+      if (hit && hit.fingerprint !== run.mailBaseline &&
+          (!hit.timeMs || hit.timeMs >= run.mailSinceMs - 30000)) {
+        run.mailCode = hit.code;
+        run.mailStage = 'received';
+        await setProgress(run.currentIndex, 'mail_code_received', { message: '已从邮箱收到验证码' });
+        stopMailPolling();
+      }
+    } catch {}
+  }, 5000);
+}
 
 // ---------- persistent account vault (chrome.storage.local) ----------
 async function vaultGet() {
@@ -23,7 +77,7 @@ async function vaultGet() {
 async function vaultUpsert(record, saveSecrets) {
   const accounts = await vaultGet();
   const clean = { ...record };
-  if (!saveSecrets) { delete clean._password; delete clean._twoFactorSecret; }
+  if (!saveSecrets) { delete clean._password; delete clean._twoFactorSecret; delete clean._msRefreshToken; delete clean._mailUrl; }
   const key = (r) => (r.email || '').toLowerCase();
   const i = accounts.findIndex((r) => key(r) === key(clean));
   if (i >= 0) accounts[i] = { ...accounts[i], ...clean };
@@ -255,7 +309,12 @@ function settle(result) {
 
 runOne = async function (account, index) {
   stopSmsPolling();
-  if (run) { run.smsCode = null; run.smsStage = ''; run.smsBaseline = null; run.smsSinceMs = 0; }
+  stopMailPolling();
+  if (run) {
+    run.smsCode = null; run.smsStage = ''; run.smsBaseline = null; run.smsSinceMs = 0;
+    run.mailCode = null; run.mailStage = ''; run.mailBaseline = null; run.mailAccessToken = null;
+    run.startedAtMs = Date.now();
+  }
   await setProgress(index, 'clearing_cookies');
   await clearOpenAiCookies();
   run.pkce = await makePkce();
@@ -277,8 +336,11 @@ runOne = async function (account, index) {
   try {
     const tokens = await exchangeCode(result.code);
     const record = F.recordFromTokens(tokens, account.email, {
-      password: account.password, twoFactorSecret: account.twoFactorSecret,
+      password: account.loginMode === 'email' ? (account.signupPassword || '') : account.password,
+      twoFactorSecret: account.twoFactorSecret,
     });
+    if (account.msRefreshToken) record._msRefreshToken = account.msRefreshToken;
+    if (account.mailUrl) record._mailUrl = account.mailUrl;
     if (record.email && record.email.toLowerCase() !== account.email.toLowerCase()) {
       await setProgress(index, 'failed', { error: `登录到的是 ${record.email}，与队列邮箱不一致，已丢弃` });
       return null;
@@ -331,6 +393,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           hasTotp: Boolean(run.current.twoFactorSecret),
           phone: run.current.phone || '',
           hasSms: Boolean(run.current.smsApiUrl && run.current.phone),
+          loginMode: run.current.loginMode || 'password',
+          hasMail: Boolean(run.current.mailUrl || run.current.msRefreshToken),
         });
       } else sendResponse({ ok: false });
     } else if (msg.type === 'PHONE_STEP') {
@@ -355,9 +419,34 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         startSmsPolling();
       }
       sendResponse({ ok: true });
-    } else if (msg.type === 'GET_CODE') {
-      // Code step: SMS code (phone flow) takes priority over TOTP.
+    } else if (msg.type === 'EMAIL_CODE_SENT') {
+      if (run && sender.tab && sender.tab.id === run.tabId && run.current && run.current.loginMode === 'email') {
+        await setProgress(run.currentIndex, 'waiting_mail', { message: '等待邮箱验证码…' });
+        startMailPolling();
+      }
+      sendResponse({ ok: true });
+    } else if (msg.type === 'GET_SIGNUP_PASSWORD') {
+      // Signup flow asks to create a password: reuse the mailbox password if the
+      // account line carried one, otherwise generate one and keep it for the record.
       if (run && sender.tab && sender.tab.id === run.tabId && run.current) {
+        const a = run.current;
+        if (!a.signupPassword) {
+          a.signupPassword = a.mailPassword ||
+            ('Ca!' + Array.from(crypto.getRandomValues(new Uint8Array(12)))
+              .map((b) => 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789'[b % 58]).join(''));
+        }
+        sendResponse({ ok: true, password: a.signupPassword });
+      } else sendResponse({ ok: false });
+    } else if (msg.type === 'GET_CODE') {
+      // Code step priority: email code (email-login mode) > SMS code > TOTP.
+      if (run && sender.tab && sender.tab.id === run.tabId && run.current) {
+        if (run.current.loginMode === 'email') {
+          if (run.mailCode) { sendResponse({ ok: true, source: 'mail', code: run.mailCode }); return; }
+          if (run.mailStage === 'timeout') { sendResponse({ ok: true, source: 'mail_timeout' }); return; }
+          startMailPolling();
+          sendResponse({ ok: true, source: 'mail_pending' });
+          return;
+        }
         if (run.smsCode) { sendResponse({ ok: true, source: 'sms', code: run.smsCode }); return; }
         if (run.smsStage === 'waiting') { sendResponse({ ok: true, source: 'sms_pending' }); return; }
         if (run.current.twoFactorSecret) {

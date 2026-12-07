@@ -37,7 +37,7 @@
   <div class="sub">批量 Codex OAuth 登录 → sub2api / Cockpit 凭证<br>全程本地，关掉 Chrome 即清会话数据</div>
 </header>
 <main>
-  <textarea id="input" placeholder="一行一个：&#10;邮箱----密码----2FA密钥&#10;user@example.com----password----BASE32SECRET&#10;带接码可再加两段：----手机号----接码API地址"></textarea>
+  <textarea id="input" placeholder="一行一个，三种格式都认：&#10;1) 密码登录：邮箱----密码----2FA密钥（可再加 ----手机号----短信接码API）&#10;2) 邮箱码登录：邮箱----邮箱取件链接https://...&#10;3) Outlook邮箱码：邮箱----邮箱密码----client_id----邮箱refresh_token"></textarea>
   <textarea id="smsInput" style="height:64px;margin-top:6px" placeholder="接码池（可空，一行一个，按顺序对应上面的账号）：&#10;手机号----接码API地址&#10;1xxxxxxxxxx----https://api.sms8.net/api/record?token=..."></textarea>
   <div class="row">
     <button id="parse">解析</button>

@@ -37,6 +37,19 @@ Chrome 插件：批量粘贴 `邮箱----密码----2FA密钥`，逐个自动完�
    第三段是 2FA 的 Base32 种子（不是 6 位验证码本身），插件本地按 RFC 6238 算码。
    没有 2FA 的账号只写两段；多余的段（如取件链接）会被忽略。
 
+   也可以走**邮箱验证码登录**（自动切换登录方式），两种行格式：
+
+   ```
+   xxx@xxx.com----https://邮箱取件链接
+   EvieFreedle@outlook.com----邮箱密码----client_id----邮箱refresh_token
+   ```
+
+   第二种是 Outlook 邮箱凭证：插件用 refresh_token 换微软 token，经 Microsoft
+   Graph（兜底 Outlook API）读收件箱，自动取 OpenAI 的验证码邮件。
+   邮箱未注册过 OpenAI 时，授权流程会自动转注册：插件自动填验证码、注册资料
+   （姓名/生日从邮箱名生成、生日 1995-06-15），遇到「创建密码」步时用邮箱密码、
+   没有则随机生成并存进该账号的凭证记录（导出/管理库可见）。
+
 2. （可选）接码：需要手机验证的账号，在「接码池」按顺序填
    `手机号----接码API地址`（如 sms8 的 `api/record?token=...`），或直接写在账号行
    第 4/5 段。插件到手机验证步会自动填号、点发送，并每 5 秒轮询 API 取新码
@@ -95,6 +108,7 @@ content/login.js       登录页自动填表状态机
 lib/totp.js            纯 JS SHA-1/HMAC/TOTP（无依赖）
 lib/format.js          账号行解析、JWT 解析、两种凭证格式构建
 lib/sms.js             接码池解析、短信验证码提取（sms8 形状 + 通用兜底）
+lib/mail.js            邮箱验证码提取、Outlook 微软 token 交换与 Graph 读信
 sidepanel/             右侧边栏管理界面（粘贴、进度、导出）
 tests/                 逻辑测试
 ```

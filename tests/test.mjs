@@ -98,4 +98,26 @@ assert.equal(withPhone.accounts[0].phone, '12769556602');
 assert.ok(withPhone.accounts[0].smsApiUrl.startsWith('https://api.sms8.net/'));
 console.log('sms ok');
 
+// --- email-code login forms + mail extraction ---
+const M = require('../lib/mail.js');
+const formB = F.parseAccounts('someone@xxx.com----https://mail.example.com/pickup?k=abc');
+assert.equal(formB.accounts[0].loginMode, 'email');
+assert.equal(formB.accounts[0].mailUrl, 'https://mail.example.com/pickup?k=abc');
+const formC = F.parseAccounts('EvieFreedle@outlook.com----KL3JgIkr----9e5f94bc-e8a4-4e73-b8be-63364c29d753----' + 'M.C526_BAY.token.'.repeat(8) + '$$');
+assert.equal(formC.accounts[0].loginMode, 'email');
+assert.equal(formC.accounts[0].msClientId, '9e5f94bc-e8a4-4e73-b8be-63364c29d753');
+assert.ok(!formC.accounts[0].msRefreshToken.endsWith('$'), 'trailing $$ stripped');
+assert.equal(formC.accounts[0].mailPassword, 'KL3JgIkr');
+const graphJson = JSON.stringify({ value: [{
+  subject: 'Your OpenAI verification code',
+  bodyPreview: 'Your verification code is 731204. It expires soon.',
+  receivedDateTime: '2026-12-07T07:40:00Z',
+  from: { emailAddress: { address: 'noreply@openai.com' } },
+}]});
+const mailHit = M.extractMailCode(graphJson);
+assert.equal(mailHit.code, '731204');
+assert.ok(mailHit.timeMs > 0);
+assert.equal(M.extractMailCode('{"value":[]}'), null);
+console.log('mail ok');
+
 console.log('ALL TESTS PASSED');

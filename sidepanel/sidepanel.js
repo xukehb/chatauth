@@ -10,6 +10,7 @@ const STATUS_TEXT = {
   filling_totp: '填 2FA', manual_required: '等你手动处理', page_error: '页面报错',
   exchanging_token: '换 token', done: '成功', failed: '失败',
   filling_phone: '填手机号', waiting_sms: '等短信验证码', sms_code_received: '已收到短信码',
+  waiting_mail: '等邮箱验证码', mail_code_received: '已收到邮箱码', filling_profile: '填注册资料',
 };
 let results = [];
 
@@ -160,7 +161,12 @@ $('start').addEventListener('click', async () => {
     const origins = new Set();
     const grab = (txt) => String(txt || '').split(/\r?\n/).forEach((line) => {
       const m = line.match(/https?:\/\/[^/\s]+/);
-      if (m && /sms|record|api/i.test(line)) origins.add(m[0] + '/*');
+      if (m) origins.add(m[0] + '/*');
+      if (/outlook|microsoft/i.test(line)) {
+        origins.add('https://login.microsoftonline.com/*');
+        origins.add('https://graph.microsoft.com/*');
+        origins.add('https://outlook.office.com/*');
+      }
     });
     grab($('smsInput').value); grab($('input').value);
     if (origins.size) await chrome.permissions.request({ origins: [...origins] });
