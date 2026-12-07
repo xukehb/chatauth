@@ -1,0 +1,6 @@
+# Never commit real credentials
+accounts*.txt
+*.credential.json
+codex-*.json
+sub2api-accounts.json
+cockpit-codex-accounts.json

@@ -1,0 +1,182 @@
+// ChatAuth login automation on auth.openai.com / chatgpt.com.
+// Heuristic state machine: inspect visible inputs/buttons every 900ms and act
+// on the current step (email -> password -> authenticator TOTP -> consent).
+// Pauses for manual handling on: phone verification, CAPTCHA, email OTP.
+// Credentials come from the background (current account only), never stored here.
+(function () {
+  'use strict';
+  if (window.__chatauthLoaded) return;
+  window.__chatauthLoaded = true;
+
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  let creds = null;
+  let lastKey = '';
+  let lastAt = 0;
+  let totpUsedFor = ''; // code value already submitted, avoid resubmitting same window
+  let reportedManual = '';
+
+  async function getCreds() {
+    if (creds) return creds;
+    try {
+      const res = await chrome.runtime.sendMessage({ type: 'GET_CURRENT' });
+      if (res && res.ok) creds = res;
+    } catch {}
+    return creds;
+  }
+  function status(s, extra) {
+    chrome.runtime.sendMessage({ type: 'STATUS', status: s, extra }).catch(() => {});
+  }
+  function pageText() { return (document.body && document.body.innerText || '').slice(0, 4000); }
+  function visible(el) {
+    if (!el) return false;
+    const r = el.getBoundingClientRect();
+    const st = getComputedStyle(el);
+    return r.width > 0 && r.height > 0 && st.visibility !== 'hidden' && st.display !== 'none' && !el.disabled;
+  }
+  function inputs(selector) { return Array.from(document.querySelectorAll(selector)).filter(visible); }
+
+  function setValue(el, value) {
+    const proto = el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+    const setter = Object.getOwnPropertyDescriptor(proto, 'value').set;
+    setter.call(el, value);
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+    el.dispatchEvent(new Event('change', { bubbles: true }));
+  }
+  function clickButton(patterns) {
+    const btns = Array.from(document.querySelectorAll('button, [role="button"], input[type="submit"]')).filter(visible);
+    for (const b of btns) {
+      const label = (b.innerText || b.value || b.getAttribute('aria-label') || '').trim();
+      if (patterns.some((re) => re.test(label))) { b.click(); return label; }
+    }
+    return null;
+  }
+  const CONTINUE = [/^continue$/i, /^next$/i, /^log ?in$/i, /^sign ?in$/i, /^verify$/i, /^submit$/i, /继续/, /下一步/, /登录/, /验证/];
+
+  function act(key, fn) {
+    const now = Date.now();
+    if (key === lastKey && now - lastAt < 6000) return false;
+    lastKey = key; lastAt = now;
+    fn();
+    return true;
+  }
+  function manual(kind, message) {
+    if (reportedManual === kind) return;
+    reportedManual = kind;
+    status('manual_required', { kind, message });
+  }
+
+  async function tick() {
+    const url = location.href;
+    if (url.startsWith('http://localhost:1455/')) return; // background intercepts
+    const text = pageText();
+    const lower = text.toLowerCase();
+
+    // --- hard stops for manual handling ---
+    if (/add-phone|phone-verification/.test(url) || inputs('input[type="tel"]').length) {
+      manual('phone', '需要手机验证，请在登录页手动完成');
+      return;
+    }
+    if (document.querySelector('iframe[src*="challenges.cloudflare"], iframe[src*="captcha"], [class*="cf-turnstile"]') ||
+        /verify you are human|确认您是人类|真人验证/.test(lower)) {
+      manual('captcha', '出现真人验证，请手动完成');
+      return;
+    }
+
+    const c = await getCreds();
+    if (!c) return; // not a ChatAuth-run tab
+
+    // --- error banner ---
+    const errEl = document.querySelector('[role="alert"], .error, [class*="error"]');
+    if (errEl && visible(errEl) && errEl.innerText.trim() &&
+        /incorrect|invalid|wrong|expired|不正确|错误|无效|已过期/i.test(errEl.innerText)) {
+      status('page_error', { message: errEl.innerText.trim().slice(0, 200) });
+    }
+
+    // --- email step ---
+    const emailInput = inputs('input[type="email"], input[name="email"], input[name="username"], input[autocomplete="username"]')[0];
+    if (emailInput) {
+      act('email:' + url, async () => {
+        status('filling_email');
+        emailInput.focus();
+        if (emailInput.value !== c.email) setValue(emailInput, c.email);
+        await sleep(300);
+        if (!clickButton(CONTINUE)) {
+          const form = emailInput.closest('form');
+          if (form) form.requestSubmit();
+        }
+      });
+      return;
+    }
+
+    // --- password step ---
+    const pwInput = inputs('input[type="password"]')[0];
+    if (pwInput) {
+      act('password:' + url, async () => {
+        status('filling_password');
+        pwInput.focus();
+        if (pwInput.value !== c.password) setValue(pwInput, c.password);
+        await sleep(300);
+        if (!clickButton(CONTINUE)) {
+          const form = pwInput.closest('form');
+          if (form) form.requestSubmit();
+        }
+      });
+      return;
+    }
+
+    // --- one-time code step ---
+    const codeBoxes = inputs('input[maxlength="1"][inputmode="numeric"], input[maxlength="1"][autocomplete="one-time-code"]');
+    const codeInput = inputs('input[autocomplete="one-time-code"], input[name="code"], input[inputmode="numeric"], input[name="totp"], input[id*="code" i]')[0];
+    if (codeBoxes.length >= 4 || codeInput) {
+      const isEmailCode = /check your (email|inbox)|sent (to|a code to) your email|邮箱.*验证码|查看你的邮箱/.test(lower) &&
+        !/authenticator|身份验证器|验证器应用/.test(lower);
+      if (isEmailCode) {
+        manual('email_code', '登录要求邮箱验证码，请在登录页手动输入');
+        return;
+      }
+      // If the page offers a choice of methods, pick the authenticator app first.
+      if (/authenticator|身份验证器/.test(lower) && !codeInput && codeBoxes.length < 4) {
+        act('choose-totp:' + url, () => {
+          const opt = Array.from(document.querySelectorAll('button, [role="button"], a, li, label')).filter(visible)
+            .find((el) => /authenticator|身份验证器|验证器应用/i.test(el.innerText || ''));
+          if (opt) opt.click();
+        });
+        return;
+      }
+      if (!c.hasTotp) { manual('totp_missing', '登录要求 2FA，但该账号没有提供 2FA 密钥'); return; }
+      const res = await chrome.runtime.sendMessage({ type: 'GET_TOTP' }).catch(() => null);
+      if (!res || !res.ok || !res.code) return;
+      if (res.code === totpUsedFor) return; // wait for the next 30s window
+      act('totp:' + url + ':' + res.code, async () => {
+        status('filling_totp');
+        totpUsedFor = res.code;
+        if (codeBoxes.length >= 4) {
+          codeBoxes.forEach((box, i) => { box.focus(); setValue(box, res.code[i] || ''); });
+        } else if (codeInput) {
+          codeInput.focus();
+          setValue(codeInput, res.code);
+        }
+        await sleep(300);
+        clickButton(CONTINUE);
+      });
+      return;
+    }
+
+    // --- method choice page (no inputs yet) ---
+    if (/authenticator|身份验证器|验证器应用/.test(lower)) {
+      act('choose-totp2:' + url, () => {
+        const opt = Array.from(document.querySelectorAll('button, [role="button"], a, li, label')).filter(visible)
+          .find((el) => /authenticator|身份验证器|验证器应用/i.test(el.innerText || ''));
+        if (opt) opt.click();
+      });
+      return;
+    }
+
+    // --- consent / workspace / account chooser: just continue ---
+    if (/auth\.openai\.com/.test(url)) {
+      act('continue:' + url, () => { clickButton([/^continue$/i, /^select$/i, /^allow$/i, /继续/, /选择/]); });
+    }
+  }
+
+  setInterval(() => { tick().catch(() => {}); }, 900);
+})();
