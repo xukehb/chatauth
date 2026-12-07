@@ -40,10 +40,12 @@ function renderRows(state) {
       const p = progress[i] || {};
       const st = p.status || 'queued';
       const cls = st === 'done' ? 'ok' : st === 'failed' ? 'bad'
-        : (st === 'manual_required' || st === 'page_error') ? 'wait' : '';
+        : (st === 'manual_required' || st === 'page_error') ? 'wait'
+        : st === 'queued' ? '' : 'info';
       const note = p.message || p.error || (p.kind ? `(${p.kind})` : '');
-      return `<div class="card"><span class="badge ${cls}">${esc(STATUS_TEXT[st] || st)}</span>` +
+      return `<div class="card"><div class="card-head">` +
         `<div class="email">${i + 1}. ${esc(email)}</div>` +
+        `<span class="badge ${cls}">${esc(STATUS_TEXT[st] || st)}</span></div>` +
         (note ? `<div class="note">${esc(note)}</div>` : '') + `</div>`;
     }).join('');
     const done = Object.values(progress).filter((p) => p.status === 'done' || p.status === 'failed').length;
@@ -95,7 +97,9 @@ function renderVault() {
     const badge = r.refresh_error
       ? `<span class="badge bad">刷新失败</span>`
       : `<span class="badge ${alive ? 'ok' : 'wait'}">${alive ? '有效' : 'access 已过期'}</span>`;
-    card.innerHTML = `${badge}<div class="email"><label><input type="checkbox" class="vault-check" data-email="${esc(r.email)}"> ${esc(r.email)}</label></div>` +
+    card.innerHTML = `<div class="card-head"><label class="check vault-title">` +
+      `<input type="checkbox" class="vault-check" data-email="${esc(r.email)}">` +
+      `<span>${esc(r.email)}</span></label>${badge}</div>` +
       `<div class="note">套餐 ${esc(r.plan_type || '?')} · 到期 ${esc(r.expired || '?')}<br>上次刷新 ${esc(r.last_refresh || '?')}` +
       (r.refresh_error ? `<br>刷新错误：${esc(r.refresh_error)}` : '') + `</div>`;
     const row = document.createElement('div');
