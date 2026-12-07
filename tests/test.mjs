@@ -81,4 +81,21 @@ assert.equal(a0.credentials.plan_type, 'plus');
 assert.ok(!('expires_at' in a0), 'refresh-token accounts must not auto-pause');
 console.log('sub2api ok');
 
+// --- SMS pool + extraction (sms8 shape) ---
+const S = require('../lib/sms.js');
+const pool = S.parseSmsPool('12769556602----https://api.sms8.net/api/record?token=abc\nbad-line');
+assert.equal(pool.pool.length, 1);
+assert.equal(pool.pool[0].phone, '12769556602');
+assert.equal(pool.errors.length, 1);
+const noCode = S.extractSmsCode('{"code":0,"msg":"No verification code","data":{"code":"","code_time":""}}');
+assert.equal(noCode, null);
+const hit = S.extractSmsCode('{"code":0,"msg":"ok","data":{"code":"483920","code_time":"2026-12-07 15:31:00"}}');
+assert.equal(hit.code, '483920');
+const stale = S.extractSmsCode('{"code":0,"data":{"code":"111111","code_time":"2020-01-01 00:00:00"}}', { sinceMs: Date.parse('2026-12-07T00:00:00Z') });
+assert.equal(stale, null);
+const withPhone = F.parseAccounts('x@example.com----pw----JBSWY3DPEHPK3PXP----12769556602----https://api.sms8.net/api/record?token=abc');
+assert.equal(withPhone.accounts[0].phone, '12769556602');
+assert.ok(withPhone.accounts[0].smsApiUrl.startsWith('https://api.sms8.net/'));
+console.log('sms ok');
+
 console.log('ALL TESTS PASSED');

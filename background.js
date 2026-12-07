@@ -5,7 +5,7 @@
 //   -> intercept http://localhost:1455/auth/callback?code=...
 //   -> POST https://auth.openai.com/oauth/token -> record -> next account
 // Queue + results live in chrome.storage.session only (wiped when Chrome closes).
-importScripts('lib/totp.js', 'lib/format.js');
+importScripts('lib/totp.js', 'lib/format.js', 'lib/sms.js');
 
 // Management UI is the right-hand side panel: clicking the toolbar icon opens it.
 if (chrome.sidePanel && chrome.sidePanel.setPanelBehavior) {
@@ -14,6 +14,76 @@ if (chrome.sidePanel && chrome.sidePanel.setPanelBehavior) {
 
 const F = self.ChatAuthFormat;
 const T = self.ChatAuthTotp;
+const S = self.ChatAuthSms;
+
+// ---------- persistent account vault (chrome.storage.local) ----------
+async function vaultGet() {
+  return (await chrome.storage.local.get('chatauthAccounts')).chatauthAccounts || [];
+}
+async function vaultUpsert(record, saveSecrets) {
+  const accounts = await vaultGet();
+  const clean = { ...record };
+  if (!saveSecrets) { delete clean._password; delete clean._twoFactorSecret; }
+  const key = (r) => (r.email || '').toLowerCase();
+  const i = accounts.findIndex((r) => key(r) === key(clean));
+  if (i >= 0) accounts[i] = { ...accounts[i], ...clean };
+  else accounts.push(clean);
+  await chrome.storage.local.set({ chatauthAccounts: accounts });
+  return accounts;
+}
+async function vaultReplace(accounts) {
+  await chrome.storage.local.set({ chatauthAccounts: accounts });
+}
+
+// ---------- credential refresh (refresh_token -> new tokens) ----------
+async function refreshRecord(record) {
+  if (!record.refresh_token) throw new Error('没有 refresh_token，无法刷新');
+  const body = new URLSearchParams({
+    grant_type: 'refresh_token',
+    client_id: F.OPENAI_CLIENT_ID,
+    refresh_token: record.refresh_token,
+  });
+  const res = await fetch(TOKEN_URL, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: body.toString(),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data.access_token) {
+    throw new Error(`HTTP ${res.status}: ${data.error_description || data.error || '刷新失败'}`);
+  }
+  const fresh = F.recordFromTokens({
+    access_token: data.access_token,
+    // refresh tokens may rotate; keep the old one if none is returned
+    refresh_token: data.refresh_token || record.refresh_token,
+    id_token: data.id_token || record.id_token,
+    expires_in: data.expires_in,
+  }, record.email, {});
+  return {
+    ...record, ...fresh,
+    _password: record._password, _twoFactorSecret: record._twoFactorSecret,
+    refresh_error: '',
+  };
+}
+async function refreshAccounts(emails) {
+  const accounts = await vaultGet();
+  const wanted = emails && emails.length
+    ? new Set(emails.map((e) => e.toLowerCase())) : null;
+  const summary = [];
+  for (let i = 0; i < accounts.length; i++) {
+    const r = accounts[i];
+    if (wanted && !wanted.has((r.email || '').toLowerCase())) continue;
+    try {
+      accounts[i] = await refreshRecord(r);
+      summary.push({ email: r.email, ok: true });
+    } catch (e) {
+      accounts[i] = { ...r, refresh_error: String(e.message || e) };
+      summary.push({ email: r.email, ok: false, error: String(e.message || e) });
+    }
+  }
+  await vaultReplace(accounts);
+  return summary;
+}
 const REDIRECT_URI = 'http://localhost:1455/auth/callback';
 const TOKEN_URL = 'https://auth.openai.com/oauth/token';
 const PER_ACCOUNT_TIMEOUT_MS = 240000;
@@ -99,9 +169,42 @@ async function exchangeCode(code) {
 
 let runOne; // assigned below (needs settle())
 
-async function runQueue(accounts) {
+// ---------- SMS 接码 polling ----------
+async function fetchSms(apiUrl, sinceMs) {
+  const res = await fetch(apiUrl, { method: 'GET' });
+  const text = await res.text();
+  return S.extractSmsCode(text, { sinceMs });
+}
+function stopSmsPolling() {
+  if (run && run.smsTimer) { clearInterval(run.smsTimer); run.smsTimer = null; }
+}
+function startSmsPolling() {
+  if (!run || !run.current || !run.current.smsApiUrl) return;
+  stopSmsPolling();
+  const sinceMs = run.smsSinceMs || Date.now();
+  run.smsTimer = setInterval(async () => {
+    if (!run || run.smsCode) { stopSmsPolling(); return; }
+    if (Date.now() - sinceMs > 180000) {
+      stopSmsPolling();
+      run.smsStage = 'timeout';
+      await setProgress(run.currentIndex, 'manual_required', { kind: 'sms_timeout', message: '接码超时（3 分钟未收到短信），请手动输入或检查接码 API' });
+      return;
+    }
+    try {
+      const hit = await fetchSms(run.current.smsApiUrl, sinceMs);
+      if (hit && hit.fingerprint !== run.smsBaseline) {
+        run.smsCode = hit.code;
+        run.smsStage = 'received';
+        await setProgress(run.currentIndex, 'sms_code_received', { message: '已收到短信验证码' });
+        stopSmsPolling();
+      }
+    } catch {}
+  }, 5000);
+}
+
+async function runQueue(accounts, saveSecrets) {
   if (run) return;
-  run = { tabId: null };
+  run = { tabId: null, saveSecrets: Boolean(saveSecrets) };
   const results = [];
   await setState({ running: true, progress: {}, results: [] });
   for (let i = 0; i < accounts.length; i++) {
@@ -114,6 +217,7 @@ async function runQueue(accounts) {
     if (record) {
       results.push(record);
       await setState({ results });
+      await vaultUpsert(record, run && run.saveSecrets).catch(() => {});
     }
     if (!run) break; // stopped
   }
@@ -150,6 +254,8 @@ function settle(result) {
 }
 
 runOne = async function (account, index) {
+  stopSmsPolling();
+  if (run) { run.smsCode = null; run.smsStage = ''; run.smsBaseline = null; run.smsSinceMs = 0; }
   await setProgress(index, 'clearing_cookies');
   await clearOpenAiCookies();
   run.pkce = await makePkce();
@@ -190,9 +296,23 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     if (msg.type === 'START') {
       const { accounts, errors } = F.parseAccounts(msg.text || '');
       if (!accounts.length) { sendResponse({ ok: false, error: '没有可用的账号行', errors }); return; }
-      await setState({ queueEmails: accounts.map((a) => a.email), errors });
-      runQueue(accounts);
-      sendResponse({ ok: true, count: accounts.length, errors });
+      // Merge the 接码 pool (by order) into accounts that don't carry their own.
+      const { pool, errors: smsErrors } = S.parseSmsPool(msg.smsText || '');
+      accounts.forEach((a, i) => {
+        if (!a.smsApiUrl && pool[i]) { a.phone = pool[i].phone; a.smsApiUrl = pool[i].apiUrl; }
+      });
+      const allErrors = [...errors, ...smsErrors];
+      await setState({ queueEmails: accounts.map((a) => a.email), errors: allErrors });
+      runQueue(accounts, msg.saveSecrets);
+      sendResponse({ ok: true, count: accounts.length, errors: allErrors });
+    } else if (msg.type === 'REFRESH') {
+      const summary = await refreshAccounts(msg.emails || null);
+      sendResponse({ ok: true, summary });
+    } else if (msg.type === 'VAULT_DELETE') {
+      const emails = new Set((msg.emails || []).map((e) => e.toLowerCase()));
+      const accounts = (await vaultGet()).filter((r) => !emails.has((r.email || '').toLowerCase()));
+      await vaultReplace(accounts);
+      sendResponse({ ok: true, count: accounts.length });
     } else if (msg.type === 'STOP') {
       if (run) {
         if (run.tabId) { try { await chrome.tabs.remove(run.tabId); } catch {} }
@@ -209,8 +329,45 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           email: run.current.email,
           password: run.current.password,
           hasTotp: Boolean(run.current.twoFactorSecret),
+          phone: run.current.phone || '',
+          hasSms: Boolean(run.current.smsApiUrl && run.current.phone),
         });
       } else sendResponse({ ok: false });
+    } else if (msg.type === 'PHONE_STEP') {
+      // Login page reached the phone step. Take a baseline read of the SMS API
+      // (so a stale code is ignored), then hand the number back for filling.
+      if (run && sender.tab && sender.tab.id === run.tabId && run.current &&
+          run.current.smsApiUrl && run.current.phone) {
+        if (!run.smsSinceMs) {
+          run.smsSinceMs = Date.now();
+          try {
+            const base = await fetchSms(run.current.smsApiUrl, 0);
+            run.smsBaseline = base ? base.fingerprint : null;
+          } catch { run.smsBaseline = null; }
+        }
+        await setProgress(run.currentIndex, 'filling_phone');
+        sendResponse({ ok: true, phone: run.current.phone });
+      } else sendResponse({ ok: false });
+    } else if (msg.type === 'SMS_SENT') {
+      if (run && sender.tab && sender.tab.id === run.tabId) {
+        run.smsStage = 'waiting';
+        await setProgress(run.currentIndex, 'waiting_sms', { message: '短信已发送，等待接码…' });
+        startSmsPolling();
+      }
+      sendResponse({ ok: true });
+    } else if (msg.type === 'GET_CODE') {
+      // Code step: SMS code (phone flow) takes priority over TOTP.
+      if (run && sender.tab && sender.tab.id === run.tabId && run.current) {
+        if (run.smsCode) { sendResponse({ ok: true, source: 'sms', code: run.smsCode }); return; }
+        if (run.smsStage === 'waiting') { sendResponse({ ok: true, source: 'sms_pending' }); return; }
+        if (run.current.twoFactorSecret) {
+          try {
+            sendResponse({ ok: true, source: 'totp', code: T.totpWithRemaining(run.current.twoFactorSecret).code });
+            return;
+          } catch (e) { sendResponse({ ok: false, error: String(e.message || e) }); return; }
+        }
+      }
+      sendResponse({ ok: false });
     } else if (msg.type === 'GET_TOTP') {
       if (run && sender.tab && sender.tab.id === run.tabId && run.current && run.current.twoFactorSecret) {
         try {

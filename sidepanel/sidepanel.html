@@ -37,12 +37,14 @@
   <div class="sub">批量 Codex OAuth 登录 → sub2api / Cockpit 凭证<br>全程本地，关掉 Chrome 即清会话数据</div>
 </header>
 <main>
-  <textarea id="input" placeholder="一行一个：&#10;邮箱----密码----2FA密钥&#10;user@example.com----password----BASE32SECRET"></textarea>
+  <textarea id="input" placeholder="一行一个：&#10;邮箱----密码----2FA密钥&#10;user@example.com----password----BASE32SECRET&#10;带接码可再加两段：----手机号----接码API地址"></textarea>
+  <textarea id="smsInput" style="height:64px;margin-top:6px" placeholder="接码池（可空，一行一个，按顺序对应上面的账号）：&#10;手机号----接码API地址&#10;1xxxxxxxxxx----https://api.sms8.net/api/record?token=..."></textarea>
   <div class="row">
     <button id="parse">解析</button>
     <button id="start" class="primary">开始登录</button>
     <button id="stop" class="danger" disabled>停止</button>
   </div>
+  <label class="sens"><input type="checkbox" id="saveSecrets"> 把密码/2FA 一并存入本地账号管理库（方便重登；不勾选则管理库只存凭证 token）</label>
   <div id="summary" class="hint"></div>
   <div id="parseErrors" class="err"></div>
 
@@ -56,6 +58,16 @@
   </div>
   <div id="perFile" class="row"></div>
   <label class="sens"><input type="checkbox" id="sensitive"> Cockpit/CPA 附带密码与 2FA（方便重登，文件等于账号本身，谨慎保管）</label>
+
+  <h2>账号管理 <span id="vaultCount" class="hint"></span></h2>
+  <div class="hint">成功登录的凭证自动存到这里（本机 local 存储）。access_token 过期前可一键用 refresh_token 刷新；刷新报 invalid_grant 说明凭证已失效，需要重登。</div>
+  <div class="row">
+    <button id="refreshAll">全部刷新</button>
+    <button id="exportSelCockpit">导出选中 Cockpit</button>
+    <button id="exportSelSub2api">导出选中 sub2api</button>
+    <button id="deleteSel" class="danger">删除选中</button>
+  </div>
+  <div id="vaultRows"><div class="empty">管理库还是空的。</div></div>
 
   <h2>日志</h2>
   <div id="log"></div>

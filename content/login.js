@@ -71,9 +71,31 @@
     const text = pageText();
     const lower = text.toLowerCase();
 
-    // --- hard stops for manual handling ---
-    if (/add-phone|phone-verification/.test(url) || inputs('input[type="tel"]').length) {
-      manual('phone', '需要手机验证，请在登录页手动完成');
+    // --- phone verification step ---
+    const telInput = inputs('input[type="tel"]')[0];
+    if (/add-phone|phone-verification/.test(url) || telInput) {
+      const cc = await getCreds();
+      if (cc && cc.hasSms && telInput) {
+        act('phone:' + url, async () => {
+          status('filling_phone');
+          const res = await chrome.runtime.sendMessage({ type: 'PHONE_STEP' }).catch(() => null);
+          const phone = (res && res.phone) || cc.phone;
+          const smsOpt = Array.from(document.querySelectorAll('button, [role="button"], label, li')).filter(visible)
+            .find((el) => /text message|sms|短信/i.test(el.innerText || ''));
+          if (smsOpt) smsOpt.click();
+          // If the widget shows a +1 country prefix, it wants the national number.
+          const national = phone.length === 11 && phone.startsWith('1') && /\+1/.test(text)
+            ? phone.slice(1) : phone;
+          telInput.focus();
+          if (telInput.value.replace(/\D/g, '') !== national) setValue(telInput, national);
+          await sleep(400);
+          if (clickButton([/send|text|continue|next/i, /发送/, /继续/, /下一步/])) {
+            chrome.runtime.sendMessage({ type: 'SMS_SENT' }).catch(() => {});
+          }
+        });
+      } else {
+        manual('phone', '需要手机验证，但该账号没有接码配置，请手动完成');
+      }
       return;
     }
     if (document.querySelector('iframe[src*="challenges.cloudflare"], iframe[src*="captcha"], [class*="cf-turnstile"]') ||
@@ -128,8 +150,15 @@
     const codeBoxes = inputs('input[maxlength="1"][inputmode="numeric"], input[maxlength="1"][autocomplete="one-time-code"]');
     const codeInput = inputs('input[autocomplete="one-time-code"], input[name="code"], input[inputmode="numeric"], input[name="totp"], input[id*="code" i]')[0];
     if (codeBoxes.length >= 4 || codeInput) {
+      // Ask the background first: an SMS code from the phone flow wins over TOTP.
+      const codeRes = await chrome.runtime.sendMessage({ type: 'GET_CODE' }).catch(() => null);
+      if (codeRes && codeRes.ok && codeRes.source === 'sms_pending') {
+        status('waiting_sms');
+        return; // SMS not arrived yet; do not fill anything
+      }
       const isEmailCode = /check your (email|inbox)|sent (to|a code to) your email|邮箱.*验证码|查看你的邮箱/.test(lower) &&
-        !/authenticator|身份验证器|验证器应用/.test(lower);
+        !/authenticator|身份验证器|验证器应用/.test(lower) &&
+        !(codeRes && codeRes.source === 'sms');
       if (isEmailCode) {
         manual('email_code', '登录要求邮箱验证码，请在登录页手动输入');
         return;
@@ -143,9 +172,14 @@
         });
         return;
       }
-      if (!c.hasTotp) { manual('totp_missing', '登录要求 2FA，但该账号没有提供 2FA 密钥'); return; }
-      const res = await chrome.runtime.sendMessage({ type: 'GET_TOTP' }).catch(() => null);
-      if (!res || !res.ok || !res.code) return;
+      if (!c.hasTotp && !(codeRes && codeRes.source === 'sms')) {
+        manual('totp_missing', '登录要求 2FA，但该账号没有提供 2FA 密钥');
+        return;
+      }
+      const res = codeRes && codeRes.ok && codeRes.code
+        ? codeRes
+        : await chrome.runtime.sendMessage({ type: 'GET_TOTP' }).catch(() => null);
+      if (!res || !res.code) return;
       if (res.code === totpUsedFor) return; // wait for the next 30s window
       act('totp:' + url + ':' + res.code, async () => {
         status('filling_totp');

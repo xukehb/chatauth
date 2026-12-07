@@ -37,7 +37,13 @@ Chrome 插件：批量粘贴 `邮箱----密码----2FA密钥`，逐个自动完�
    第三段是 2FA 的 Base32 种子（不是 6 位验证码本身），插件本地按 RFC 6238 算码。
    没有 2FA 的账号只写两段；多余的段（如取件链接）会被忽略。
 
-2. 「解析预览」确认数量 →「开始批量登录」
+2. （可选）接码：需要手机验证的账号，在「接码池」按顺序填
+   `手机号----接码API地址`（如 sms8 的 `api/record?token=...`），或直接写在账号行
+   第 4/5 段。插件到手机验证步会自动填号、点发送，并每 5 秒轮询 API 取新码
+   （按 `data.code` / `code_time` 识别，旧码忽略，3 分钟超时转手动）。
+   开始时会弹一次该 API 域名的访问授权，允许即可。
+
+3. 「解析预览」确认数量 →「开始批量登录」
 3. 插件逐个处理：清掉上一个账号的 OpenAI cookie → 打开授权页 → 自动填邮箱、
    密码、2FA → 拦截回调 code → 换 token → 关页、下一个
 4. 完成后导出：
@@ -48,9 +54,18 @@ Chrome 插件：批量粘贴 `邮箱----密码----2FA密钥`，逐个自动完�
    - **sub2api**：一份合并文档 `{type:"sub2api-data", version:1, exported_at,
      proxies:[], accounts:[{platform:"openai", type:"oauth", credentials:{...}}]}`
 
+## 账号管理与刷新凭证
+
+成功登录的凭证自动进入侧边栏「账号管理」（存本机 `chrome.storage.local`，
+关 Chrome 不丢）：每个账号显示套餐、到期时间、上次刷新时间和状态徽章，
+可单号「刷新凭证」、全部刷新、勾选批量导出（Cockpit / sub2api）或删除。
+刷新 = 用 `refresh_token` 调官方 token 接口换新 access_token（有轮换时同步换新
+refresh_token）；报 `invalid_grant` 说明凭证已失效，只能重登。
+密码/2FA 默认不进管理库，勾选「一并存入」才存。
+
 ## 必须手动的情况（插件会停住等你，不会绕）
 
-- **手机验证（add phone）**：OpenAI 对部分账号强制要求，无法跳过
+- **手机验证（add phone）**：没配接码的账号无法自动过；配了接码仍可能被 OpenAI 风控拦
 - **真人验证 / CAPTCHA**：在登录页手动完成，完成后流程自动继续
 - **邮箱验证码登录**：若页面走邮箱 OTP 而不是密码+2FA，手动输入
 
@@ -75,10 +90,11 @@ node tests/test.mjs   # TOTP RFC 向量 / 解析 / JWT / 两种导出结构
 
 ```
 manifest.json          MV3 清单
-background.js          队列编排、PKCE、回调拦截、换 token、清 cookie
+background.js          队列编排、PKCE、回调拦截、换 token、清 cookie、接码轮询、凭证刷新、管理库
 content/login.js       登录页自动填表状态机
 lib/totp.js            纯 JS SHA-1/HMAC/TOTP（无依赖）
 lib/format.js          账号行解析、JWT 解析、两种凭证格式构建
+lib/sms.js             接码池解析、短信验证码提取（sms8 形状 + 通用兜底）
 sidepanel/             右侧边栏管理界面（粘贴、进度、导出）
 tests/                 逻辑测试
 ```
