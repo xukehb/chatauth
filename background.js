@@ -7,6 +7,11 @@
 // Queue + results live in chrome.storage.session only (wiped when Chrome closes).
 importScripts('lib/totp.js', 'lib/format.js');
 
+// Management UI is the right-hand side panel: clicking the toolbar icon opens it.
+if (chrome.sidePanel && chrome.sidePanel.setPanelBehavior) {
+  chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true }).catch(() => {});
+}
+
 const F = self.ChatAuthFormat;
 const T = self.ChatAuthTotp;
 const REDIRECT_URI = 'http://localhost:1455/auth/callback';
@@ -217,8 +222,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         await setProgress(run.currentIndex, msg.status, msg.extra || {});
       }
       sendResponse({ ok: true });
-    } else if (msg.type === 'OPEN_DASHBOARD') {
-      chrome.tabs.create({ url: chrome.runtime.getURL('dashboard/dashboard.html') });
+    } else if (msg.type === 'OPEN_PANEL') {
+      if (sender.tab && sender.tab.windowId != null && chrome.sidePanel) {
+        await chrome.sidePanel.open({ windowId: sender.tab.windowId });
+      }
       sendResponse({ ok: true });
     } else {
       sendResponse({ ok: false });

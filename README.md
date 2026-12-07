@@ -24,11 +24,11 @@ Chrome 插件：批量粘贴 `邮箱----密码----2FA密钥`，逐个自动完�
 
 1. 下载本仓库，`chrome://extensions` 打开「开发者模式」
 2. 「加载已解压的扩展程序」，选择本仓库目录
-3. 点插件图标 →「打开 ChatAuth 控制台」（独立标签页，运行期间不要关）
+3. 点插件图标，管理界面在浏览器**右侧边栏**打开（小半个窗口，可拖宽窄）；批量任务在后台跑，边栏关掉重开进度不丢
 
 ## 使用
 
-1. 在控制台粘贴账号，一行一个：
+1. 在右侧边栏粘贴账号，一行一个：
 
    ```
    spender.sitters-xxxxx90@icloud.com----邮箱/账号密码----EW7JN6WAFBCxxxx7VB2KTZ7J76O
@@ -79,7 +79,6 @@ background.js          队列编排、PKCE、回调拦截、换 token、清 cook
 content/login.js       登录页自动填表状态机
 lib/totp.js            纯 JS SHA-1/HMAC/TOTP（无依赖）
 lib/format.js          账号行解析、JWT 解析、两种凭证格式构建
-dashboard/             控制台（粘贴、进度、导出）
-popup/                 图标弹窗（打开控制台）
+sidepanel/             右侧边栏管理界面（粘贴、进度、导出）
 tests/                 逻辑测试
 ```
