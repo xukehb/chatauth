@@ -186,19 +186,103 @@ function authUrl(pkce, state) {
   return `https://auth.openai.com/oauth/authorize?${p.toString()}`;
 }
 
+// Clear OpenAI cookies in every cookie store we can see. Incognito logins use a
+// separate store, so we must clear that one too when an incognito window is open.
 async function clearOpenAiCookies() {
   const domains = ['openai.com', 'chatgpt.com'];
-  for (const domain of domains) {
-    const cookies = await chrome.cookies.getAll({ domain });
-    await Promise.all(cookies.map((c) => {
-      const host = c.domain.replace(/^\./, '');
-      return chrome.cookies.remove({
-        url: `https://${host}${c.path}`,
-        name: c.name,
-        storeId: c.storeId,
-      }).catch(() => null);
-    }));
+  let stores = [null];
+  try {
+    const all = await chrome.cookies.getAllCookieStores();
+    if (all && all.length) stores = all.map((s) => s.id);
+  } catch {}
+  for (const storeId of stores) {
+    for (const domain of domains) {
+      const details = { domain };
+      if (storeId) details.storeId = storeId;
+      let cookies = [];
+      try { cookies = await chrome.cookies.getAll(details); } catch { continue; }
+      await Promise.all(cookies.map((c) => {
+        const host = c.domain.replace(/^\./, '');
+        return chrome.cookies.remove({
+          url: `https://${host}${c.path}`,
+          name: c.name,
+          storeId: c.storeId,
+        }).catch(() => null);
+      }));
+    }
   }
+}
+
+// ---------- login window: incognito by default ----------
+async function isIncognitoAllowed() {
+  try { return await chrome.extension.isAllowedIncognitoAccess(); } catch { return false; }
+}
+
+// Opens the authorize URL in a private/incognito window. Falls back to a normal
+// tab when the extension is not allowed in incognito, so login keeps working.
+async function openLoginTab(url) {
+  if (await isIncognitoAllowed()) {
+    try {
+      const win = await chrome.windows.create({ url, incognito: true, focused: true, type: 'normal' });
+      let tab = win && win.tabs && win.tabs[0];
+      if (!tab && win) tab = (await chrome.tabs.query({ windowId: win.id }))[0];
+      if (tab && tab.id != null) {
+        return { tabId: tab.id, windowId: win.id, ownWindow: true, incognito: true };
+      }
+      if (win) await chrome.windows.remove(win.id).catch(() => {});
+    } catch {}
+  }
+  const tab = await chrome.tabs.create({ url, active: true });
+  return { tabId: tab.id, windowId: tab.windowId, ownWindow: false, incognito: false };
+}
+
+async function closeLoginTarget(target) {
+  if (!target) return;
+  const { windowId, tabId } = target;
+  try {
+    if (windowId != null) { await chrome.windows.remove(windowId); return; }
+    if (tabId != null) await chrome.tabs.remove(tabId);
+  } catch {}
+}
+
+// Close the login window/tab. Prefers the live run state, then the ids kept in
+// session storage so STOP still cleans up after the service worker restarts.
+async function closeLoginTab() {
+  let target = null;
+  if (run && (run.tabId != null || run.windowId != null)) {
+    target = { tabId: run.tabId, windowId: run.windowId };
+    run.tabId = null;
+    run.windowId = null;
+  } else {
+    try { target = (await getState()).activeLogin || null; } catch {}
+  }
+  await setState({ activeLogin: null }).catch(() => {});
+  await closeLoginTarget(target);
+}
+
+// Stop the current batch immediately: resolve the pending login, reset UI state
+// and tear down the login window. Works even if `run` was lost (service worker
+// restarted) by closing the target persisted in session storage.
+function stopRun() {
+  const target = (run && (run.tabId != null || run.windowId != null))
+    ? { tabId: run.tabId, windowId: run.windowId }
+    : null;
+  if (run) {
+    stopSmsPolling();
+    stopMailPolling();
+    if (run.currentIndex != null) {
+      setProgress(run.currentIndex, 'failed', { error: '用户停止' }).catch(() => {});
+    }
+    settle({ ok: false, error: '用户停止' });
+    run = null;
+  }
+  setState({ running: false, stopped: true }).catch(() => {});
+  (async () => {
+    let t = target;
+    if (!t) { try { t = (await getState()).activeLogin || null; } catch {} }
+    await setState({ activeLogin: null }).catch(() => {});
+    await closeLoginTarget(t);
+  })().catch(() => {});
 }
 
 async function exchangeCode(code) {
@@ -259,30 +343,40 @@ function startSmsPolling() {
 async function runQueue(accounts, saveSecrets) {
   if (run) return;
   run = { tabId: null, saveSecrets: Boolean(saveSecrets) };
-  const results = [];
-  await setState({ running: true, progress: {}, results: [] });
-  for (let i = 0; i < accounts.length; i++) {
-    run.current = accounts[i];
-    run.currentIndex = i;
-    const record = await runOne(accounts[i], i).catch(async (e) => {
-      await setProgress(i, 'failed', { error: String(e.message || e) });
-      return null;
-    });
-    if (record) {
-      results.push(record);
-      await setState({ results });
-      await vaultUpsert(record, run && run.saveSecrets).catch(() => {});
+  try {
+    const results = [];
+    await setState({ running: true, progress: {}, results: [] });
+    for (let i = 0; i < accounts.length; i++) {
+      if (!run) break; // stopped before this account starts
+      run.current = accounts[i];
+      run.currentIndex = i;
+      const record = await runOne(accounts[i], i).catch(async (e) => {
+        await setProgress(i, 'failed', { error: String(e.message || e) });
+        return null;
+      });
+      if (record) {
+        results.push(record);
+        await setState({ results });
+        await vaultUpsert(record, run && run.saveSecrets).catch(() => {});
+      }
+      if (!run) break; // stopped
     }
-    if (!run) break; // stopped
+  } finally {
+    const wasStopped = !run;
+    await closeLoginTab().catch(() => {});
+    run = null;
+    await clearOpenAiCookies().catch(() => {});
+    await setState({ running: false, stopped: wasStopped }).catch(() => {});
   }
-  const wasStopped = !run;
-  run = null;
-  await clearOpenAiCookies().catch(() => {});
-  await setState({ running: false, stopped: wasStopped });
 }
 
 chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
   if (run && tabId === run.tabId && changeInfo.url) intercept(changeInfo.url);
+});
+chrome.tabs.onRemoved.addListener((tabId) => {
+  // Login window closed by the user: fail this account instead of waiting out
+  // the 4-minute timeout with a stale "登录中" status.
+  if (run && tabId === run.tabId) settle({ ok: false, error: '登录窗口已关闭' });
 });
 chrome.webNavigation.onBeforeNavigate.addListener((details) => {
   if (run && details.frameId === 0 && details.tabId === run.tabId) intercept(details.url);
@@ -317,17 +411,30 @@ runOne = async function (account, index) {
   }
   await setProgress(index, 'clearing_cookies');
   await clearOpenAiCookies();
+  if (!run) return null; // stopped while clearing
   run.pkce = await makePkce();
   run.state = makeState();
   const promise = new Promise((resolve) => { run._settle = resolve; });
   run.timer = setTimeout(() => settle({ ok: false, error: '超时（4 分钟未完成登录）' }), PER_ACCOUNT_TIMEOUT_MS);
   await setProgress(index, 'opening_login');
-  const tab = await chrome.tabs.create({ url: authUrl(run.pkce, run.state), active: true });
-  run.tabId = tab.id;
-  await setProgress(index, 'logging_in');
+  if (!run) return null;
+  const opened = await openLoginTab(authUrl(run.pkce, run.state));
+  if (!run) { // stopped while the window was opening: close what we just opened
+    await closeLoginTarget({ tabId: opened.tabId, windowId: opened.ownWindow ? opened.windowId : null });
+    return null;
+  }
+  run.tabId = opened.tabId;
+  run.windowId = opened.ownWindow ? opened.windowId : null;
+  // Persist the target so STOP can still close it if the worker restarts.
+  await setState({ activeLogin: { tabId: run.tabId, windowId: run.windowId } });
+  if (!opened.incognito) {
+    await setProgress(index, 'logging_in', { message: '未开启无痕权限，已改用普通窗口；可在 chrome://extensions 该扩展详情中开启「允许在无痕模式下运行」' });
+  } else {
+    await setProgress(index, 'logging_in');
+  }
   const result = await promise;
   if (!run) return null; // stopped while waiting
-  if (run.tabId) { try { await chrome.tabs.remove(run.tabId); } catch {} run.tabId = null; }
+  await closeLoginTab();
   if (!result.ok) {
     await setProgress(index, 'failed', { error: result.error || '失败' });
     return null;
@@ -365,7 +472,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       });
       const allErrors = [...errors, ...smsErrors];
       await setState({ queueEmails: accounts.map((a) => a.email), errors: allErrors });
-      runQueue(accounts, msg.saveSecrets);
+      runQueue(accounts, msg.saveSecrets).catch(() => {});
       sendResponse({ ok: true, count: accounts.length, errors: allErrors });
     } else if (msg.type === 'REFRESH') {
       const summary = await refreshAccounts(msg.emails || null);
@@ -376,12 +483,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       await vaultReplace(accounts);
       sendResponse({ ok: true, count: accounts.length });
     } else if (msg.type === 'STOP') {
-      if (run) {
-        if (run.tabId) { try { await chrome.tabs.remove(run.tabId); } catch {} }
-        settle({ ok: false, error: '用户停止' });
-        run = null;
-        await setState({ running: false, stopped: true });
-      }
+      stopRun();
       sendResponse({ ok: true });
     } else if (msg.type === 'GET_CURRENT') {
       // Content script asks: what should I fill on this login tab?
